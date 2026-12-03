@@ -96,10 +96,70 @@ TOKEN=$(curl -fsS "$API/api/auth/login" -H 'Content-Type: application/json' \
 curl -fsS "$API/api/datasets" -H "Authorization: Bearer $TOKEN"
 ```
 
+## 换批试打：一卷纸的预留、选曲与回单拟合
+
+换了批纸后工坊只留一卷做试打。`backend/src/business/trial.py` 把交接口径固化为纯规则，
+`backend/src/routes/trials.py` 与 `backend/src/services/trials.py`、`backend/src/models/trial.py`
+提供持久化、幂等回单与代次栅栏；worker 与既有计算单共用循环认领试打拟合任务。
+
+**选曲口径（严格按交接顺序）**
+
+1. **先给已开打曲子留纸**：每首已开打曲目按同一口径取备料上限
+   （条件分位数预测与理论走纸下限取大，再按 0.1 米向上取整），
+   从试打卷余长中锁定 `reserved_started_m`；已开打快照随计划固化，后续拟合不改写。
+2. **再用剩下的米数选试打曲**：`trial_budget_m = 卷余长 - 已开打预留`，
+   候选曲以各自备料上限计价，整组耗米不得超过预算。
+3. **按整组算区间收窄收益**：把同一批待排曲目的预测区间按米段（默认 1 米，
+   可由 `segment_m` 调整；也可在请求中显式给 `segments` 与 `coverage`）切为区间段。
+   选中整组的收益是其覆盖区间段的**并集**加权和：多首候选能收窄同一段时只计一次，
+   响应同时给出 `benefit_raw_m`（逐曲累加）、`benefit_group_m`（整组并集）与
+   `double_counted_m`（重复部分）。候选不超过 20 时穷举可行子集取全局最优，
+   平局按“收益高 → 耗米少 → 曲目少 → 编号字典序”裁决；更大规模走并集边际贪心。
+4. **回单扣实耗、重试不重复扣**：`POST /api/trial-plans/{id}/receipts` 提交
+   `sample_id`、`actual_m`、`kind`（`normal`/`scrap`，也接受“正常/报废”等别名）
+   与回单号 `receipt_key`（或 `receipt_id`/`idempotency_key`，也认
+   `Idempotency-Key` 请求头；缺省时按回单内容生成稳定幂等键）。
+   `(plan_id, receipt_key)` 唯一约束兜底：同单号重放返回 `replayed=true` 且不新增扣米；
+   同单号内容不一致返回 409。
+5. **报废照扣纸但不进拟合**：`kind=scrap` 的回单同样计入卷余额扣减与
+   `scrap_deducted_m`，但重拟合时被排除，只把 `normal` 回单转成训练观测。
+6. **拟合失败可重试、算完才发新版、旧结果不换已开打**：
+   `POST /api/trial-plans/{id}/refit` 创建新一代 `trial_fits`（默认请求内同步执行；
+   设 `TRIAL_FIT_SYNC=false` 则仅入队由 worker 认领）。拟合失败落库为 `failed`
+   并记录原因，可用 `POST /api/trial-fits/{fit_id}/retry` 重试。成功后生成
+   `trial_result_versions` 并按代次 CAS 发布：只有 `generation > published_generation`
+   的结果成为当前版本；晚到的旧代结果标记 `superseded`，不更新计划指针，
+   更不会替换已开打曲目或原选曲组。
+
+**接口一览（均需登录，写操作需 analyst）**
+
+| 操作 | 接口 | 要点 |
+|---|---|---|
+| 创建试打计划 | `POST /api/trial-plans` | `dataset_id` 或内联 `csv`/`rows`；`roll` 登记唯一卷；`started`/`candidates`/`targets` 传样本号或完整工单 |
+| 计划详情 | `GET /api/trial-plans/{id}` | 含选曲结果、区间段收益、回单流水、拟合任务与当前版本 |
+| 计划列表 | `GET /api/trial-plans` | 最近创建在前 |
+| 确认计划 | `POST /api/trial-plans/{id}/confirm` | 置为 `active`（创建时传 `activate:true` 亦可） |
+| 提交回单 | `POST /api/trial-plans/{id}/receipts` | 幂等扣实耗；`kind=scrap` 报废照扣不进拟合 |
+| 回单列表 | `GET /api/trial-plans/{id}/receipts` | 全部回单流水 |
+| 发起重拟合 | `POST /api/trial-plans/{id}/refit` | 历史训练行 + 正常回单重拟分位数，产出新区间版本 |
+| 拟合任务查询 | `GET /api/trial-fits/{fit_id}` | `queued/running/succeeded/failed` |
+| 失败重试 | `POST /api/trial-fits/{fit_id}/retry` | 仅 `failed` 可重试；已成功返回 409 |
+| 业务交接摘要 | `GET /api/domain/trial-plan/{plan_id}` | 计划、余额与当前区间版本 |
+
+本机一键演示（先按快速启动起好服务并执行过 `seed_demo`）：
+
+```sh
+docker compose exec -T backend python -m scripts.seed_trial_demo
+```
+
+该脚本创建“试打演示·换批一卷”（R-T1，128mm，100 米；HY-T01/HY-T02 已开打预留
+22.5 米；选出 HY-T03/HY-T04/HY-T07/HY-T08，整组区间段收益 22 米且无重复计段；
+三首回单中一首报废），重复执行自动跳过。
+
 ## 开发与运行
 
-- `backend/src/business` 实现本项目的输入、算法和业务交接，主要模块为 `algorithm.py`, `allocation.py`, `demo.py`, `estimate.py`, `jobs.py`, `profile.py`, `routes.py`。
-- `backend/src/routes`、`controllers`、`services` 处理 HTTP、数据版本、异步执行、签审、导出和审计。
+- `backend/src/business` 实现本项目的输入、算法和业务交接，主要模块为 `algorithm.py`, `allocation.py`, `demo.py`, `estimate.py`, `jobs.py`, `profile.py`, `routes.py`；试打选曲规则在 `trial.py` 与 `trial_demo.py`。
+- `backend/src/routes`、`controllers`、`services` 处理 HTTP、数据版本、异步执行、签审、导出和审计；试打流程的路由与服务为 `routes/trials.py`、`services/trials.py`，持久化模型在 `models/trial.py`。
 - `backend/src/models`、`schemas` 定义持久化和接口数据。角色 `analyst/reviewer/viewer`、任务状态 `queued/running/succeeded/failed`、决定 `approve/hold` 定义在 `backend/src/constants/workflow.py`，被路由、worker、请求模型和数据模型使用。
 - `backend/migrations/bootstrap.py` 初始化数据库表。修改代码后可执行 `docker compose up -d --build --wait` 重新装载。
 - 本地开发可以先用 Compose 单独启动 `db` 和 `redis`，再在 `backend` 中按 `requirements.txt` 安装 Python 3.11 依赖。通过 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`、`JWT_ISSUER` 和可写的 `ARTIFACTS_DIR` 配置进程，运行 `uvicorn src.main:app --port 8000` 与 `python -m src.worker`。开发机的 Redis 可使用本地实例或为容器配置临时回环端口。
